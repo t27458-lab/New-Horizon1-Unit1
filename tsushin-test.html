@@ -1,0 +1,94 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>通信テスト</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0 auto;max-width:560px;padding:16px;font-family:system-ui,-apple-system,"Hiragino Sans",sans-serif;background:#f3f5f2;color:#1d2a22;line-height:1.6}
+h1{font-size:1.3rem;margin:0 0 8px}
+input,button{font:inherit;font-size:1.15rem;padding:12px 14px;border-radius:10px;border:1px solid #9aa;background:#fff;color:#1d2a22;touch-action:manipulation}
+input{width:9em;text-align:center}
+button{background:#1f5fbf;color:#fff;border-color:#1f5fbf}
+button:disabled{opacity:.4}
+ul{list-style:none;padding:0;margin:14px 0}
+li{background:#fff;border-radius:10px;padding:10px 14px;margin-bottom:8px}
+li b{float:right}
+.ok b{color:#1a9c55} .ng b{color:#c83737}
+#result{font-size:1.2rem;font-weight:700;text-align:center;padding:12px;border-radius:10px;background:#fff}
+#detail{font-size:.8rem;color:#667;white-space:pre-wrap;word-break:break-all}
+</style>
+</head>
+<body>
+<h1>📡 通信テスト（2台で使います）</h1>
+<p>2台で<b>同じ4けたの番号</b>を入れて「つなぐ」を押してください。</p>
+<p><input id="room" inputmode="numeric" maxlength="4" placeholder="例 1234"> <button id="join">つなぐ</button></p>
+<ul>
+  <li id="s1">① この端末から送る<b>－</b></li>
+  <li id="s2">② すぐに受け取る<b>－</b></li>
+  <li id="s3">③ 予備の方法で受け取る<b>－</b></li>
+  <li id="s4">④ 相手の端末と往復する<b>－</b></li>
+</ul>
+<p><button id="hello" disabled>相手に「こんにちは」を送る</button></p>
+<div id="result">番号を入れて「つなぐ」を押してください</div>
+<p id="detail"></p>
+<script>
+// 名前などの個人情報は送らない。送るのは、番号の部屋の中の、端末ごとの乱数と時刻だけ
+const DB='https://nhg-game1-default-rtdb.firebaseio.com';
+const me=Math.random().toString(36).slice(2,8);
+const $=id=>document.getElementById(id);
+let url='', seen=new Set(), es=null, timer=0, started=0, logs=[];
+const mark=(id,ok,text)=>{const li=$(id); li.className=ok===null?'':ok?'ok':'ng'; li.querySelector('b').textContent=text;};
+const log=t=>{logs.push(t); $('detail').textContent=logs.slice(-6).join('\n');};
+const say=t=>$('result').textContent=t;
+
+async function send(msg){
+  try{
+    const r=await fetch(url,{method:'POST',body:JSON.stringify({...msg,from:me,at:{'.sv':'timestamp'}})});
+    if(!r.ok){
+      mark('s1',false,'× 失敗');
+      say(r.status===401||r.status===403?'データベースの設定がまだです（先生の設定が必要）':'送れませんでした');
+      log('送信エラー '+r.status); return false;
+    }
+    mark('s1',true,'○ できた'); return true;
+  }catch(e){ mark('s1',false,'× 失敗'); say('送れませんでした。通信が止められている可能性があります'); log('送信できない: '+e.message); return false; }
+}
+// 届いたデータを1件ずつ処理する（how：どの方法で届いたか）
+function handle(key,m,how){
+  if(!m||!m.from) return;
+  if(how) mark(how,true,'○ できた');
+  if(seen.has(key)) return; seen.add(key);
+  if(m.from===me||m.at<started-5000) return;          // 自分の分と、前に残っていた分は無視
+  if(m.type==='join'){ say('相手が入りました'); send({type:'ping',t:Date.now()}); }
+  if(m.type==='ping') send({type:'pong',to:m.from,t:m.t});
+  if(m.type==='pong'&&m.to===me){ const s=((Date.now()-m.t)/1000).toFixed(1); mark('s4',true,'○ '+s+'秒'); say('✅ 2台で通信できました（往復 '+s+'秒）'); }
+  if(m.type==='hello') say('👋 相手から「こんにちは」が届きました');
+}
+const handleAll=(data,how)=>{ if(data) Object.entries(data).forEach(([k,m])=>handle(k,m,how)); };
+
+$('join').addEventListener('click',async()=>{
+  const room=$('room').value.trim();
+  if(!/^\d{4}$/.test(room)){ say('4けたの数字を入れてください'); return; }
+  if(es) es.close(); clearInterval(timer); seen=new Set(); logs=[]; log('この端末: '+me);
+  ['s1','s2','s3','s4'].forEach(id=>mark(id,null,'…'));
+  url=`${DB}/yosoku/${room}/test.json`; started=Date.now(); say('つないでいます…');
+  if(!await send({type:'join'})){ ['s2','s3','s4'].forEach(id=>mark(id,null,'－')); return; }
+  $('hello').disabled=false; say('相手を待っています…');
+  // すぐに受け取る方法（サーバーから自動で届く）
+  es=new EventSource(url);
+  es.addEventListener('put',e=>{const d=JSON.parse(e.data); if(d.path==='/') handleAll(d.data,'s2'); else handle(d.path.slice(1),d.data,'s2');});
+  es.addEventListener('patch',e=>handleAll(JSON.parse(e.data).data,'s2'));
+  es.onerror=()=>{ if($('s2').className!=='ok') mark('s2',false,'× 失敗'); log('自動受信が切れました'); };
+  // 予備の方法（こちらから1.5秒ごとに見に行く）
+  const poll=async()=>{
+    try{ const r=await fetch(url,{cache:'no-store'}); if(!r.ok) throw new Error(r.status); const d=await r.json(); mark('s3',true,'○ できた'); setTimeout(()=>handleAll(d),600); }
+    catch(e){ mark('s3',false,'× 失敗'); log('予備の受信エラー: '+e.message); }
+  };
+  poll(); timer=setInterval(poll,1500);
+  setTimeout(()=>{ if($('s2').textContent.includes('…')) mark('s2',false,'× 届かない'); },8000);
+});
+$('hello').addEventListener('click',()=>send({type:'hello'}));
+</script>
+</body>
+</html>
